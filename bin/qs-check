@@ -15,6 +15,8 @@
 #         on warnings that are not in .qmllint-baseline.
 #   px    no typed pixel numbers on geometry properties outside Theme.qml.
 #         The rule and its opt-out marker: "px" below.
+#   noscrim  nothing dims the window behind a dialog: no scrim, no
+#         translucent black ("noscrim" below).
 #   load  the app starts offscreen, the way its `kit_load` says, and logs no
 #         QML warning or error.
 #   test  the app's bin/test.
@@ -139,7 +141,11 @@ run_lint() {
     fi
   done
 
-  (cd "$shadow" && "$QMLLINT" --json "$scratch/lint.json" "${files[@]}" >"$scratch/lint.txt" 2>&1)
+  # Absolute paths: qmllint 6.12, given a relative one, fails to match a
+  # `pragma Singleton` file to its own qmldir entry and reports "Type Theme
+  # not declared as singleton in qmldir" on every singleton. The report's
+  # names are made relative to the copy again below.
+  (cd "$shadow" && "$QMLLINT" --json "$scratch/lint.json" "${files[@]/#/$shadow/}" >"$scratch/lint.txt" 2>&1)
   if [ ! -s "$scratch/lint.json" ]; then
     cat "$scratch/lint.txt"
     failed=1; note lint "qmllint wrote no report"; return
@@ -162,12 +168,15 @@ def key(rel, w):
 found = collections.Counter()
 where = {}
 for f in json.load(open(report, encoding="utf-8"))["files"]:
-    # qmllint names each file as it was given: relative to the copy.
+    # qmllint names each file as it was given: absolute, inside the copy.
     rel = os.path.normpath(os.path.relpath(f["filename"], shadow)
                            if os.path.isabs(f["filename"]) else f["filename"])
     for w in f["warnings"]:
         if w.get("type") == "info":
             continue
+        # Some messages name a file too ("component in <file>"), and do it
+        # the same way: drop the temp dir so they match from run to run.
+        w["message"] = w.get("message", "").replace(shadow + "/", "")
         k = key(rel, w)
         found[k] += 1
         where.setdefault(k, []).append(w)
@@ -310,6 +319,39 @@ PY
   local line; line="$(printf '%s\n' "$out" | sed -n 's/^SUMMARY //p')"
   if [ "$code" != 0 ]; then failed=1; note px "FAILED: ${line:-check did not run}"
   else note px "ok: $line"; fi
+}
+
+# ---- noscrim -----------------------------------------------------------------
+# No dialog, palette or sheet darkens the window behind it: the user never
+# wants a dimmed background. Omvision's dialogs had a 45% black scrim, and
+# Omvida copied it into its Modal and search palette, until both were taken
+# out. The rule fails on what a dimming layer is made of: a colour named
+# scrim, or translucent black (Qt.rgba(0, 0, 0, a), alpha() of black,
+# "#aa000000"), in the app's QML outside tests/ and SKIP_DIRS. It reads
+# code, not // comments.
+run_noscrim() {
+  local out
+  qml_files >"$scratch/noscrim-files"
+  if out="$(python3 - "$ROOT" "$scratch/noscrim-files" <<'PY'
+import re, sys
+root, listing = sys.argv[1], sys.argv[2]
+bad = re.compile(r"\bscrim\b"
+                 r"|Qt\.rgba\(\s*0(?:\.0*)?\s*,\s*0(?:\.0*)?\s*,\s*0(?:\.0*)?\s*,"
+                 r"|alpha\(\s*(?:Qt\.black|\"black\"|'black'|\"#000(?:000)?\")"
+                 r"|[\"']#(?![fF]{2})[0-9a-fA-F]{2}000000[\"']", re.I)
+hits = []
+for f in open(listing).read().split():
+    if f.startswith("tests/"):
+        continue
+    for n, line in enumerate(open(f"{root}/{f}", encoding="utf-8"), 1):
+        code = re.sub(r"(^|\s)//.*$", "", line)
+        if bad.search(code):
+            hits.append(f"{f}:{n}: {line.strip()}")
+print("\n".join(hits))
+sys.exit(1 if hits else 0)
+PY
+)"; then note noscrim "ok: nothing dims the window"
+  else printf '%s\n' "$out"; failed=1; note noscrim "FAILED: a dimming layer (see docs/layout-rules.md)"; fi
 }
 
 # ---- load --------------------------------------------------------------------
