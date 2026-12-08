@@ -26,6 +26,10 @@
 #   APP         the app's name, for temp dirs and <APP>_CHECK_LOAD_SECONDS
 #   STEPS       the steps a bare bin/check runs, in order
 #   SKIP_DIRS   top-level dirs lint and px leave alone (not the app's QML)
+#   QML_MODULES 1 when the app's QML lives in folders that import each other
+#               as Quickshell modules (`import qs.core`); lint then builds the
+#               module tree qmllint needs ("lint" below). Default 0: one flat
+#               folder, as Omvision.
 #   kit_load    a function: start the app offscreen with no real data,
 #               given a scratch dir; it is run under `timeout`
 # and may define run_<step> functions for extra steps, using `note`,
@@ -40,6 +44,7 @@ ROOT="${1:?usage: qs-check <app root> [step...]}"
 shift
 if [ ! -f "$ROOT/.qs-kit" ]; then echo "qs-check: no .qs-kit in $ROOT" >&2; exit 2; fi
 SKIP_DIRS=()
+QML_MODULES=0
 # shellcheck source=/dev/null
 . "$ROOT/.qs-kit"
 QMLLINT=/usr/lib/qt6/bin/qmllint
@@ -120,12 +125,24 @@ qml_files() {
 #
 # .qmllint.ini is copied along, so the copy is linted with the same levels a
 # hand-run qmllint in the repo gets.
+#
+# An app in folders (QML_MODULES=1, Omvida) imports them as Quickshell
+# modules: `import qs.core` is the config's core/ folder, which Quickshell
+# serves under the module name `qs` with a qmldir it synthesizes per folder.
+# qmllint finds a module only as <import path>/qs/core/qmldir, so the copy is
+# made one level down, in lint/qs/, qmllint gets lint/ as its import path,
+# and every folder with QML gets a qmldir naming the module (qs.core) and
+# listing all its types, singletons marked. Listing only the singletons, as
+# the flat copy does, is not enough here: a type reached through a module
+# import, not the folder's implicit one, must be in its qmldir. Names in the
+# report stay relative to the app's root, so the baseline is unchanged.
 run_lint() {
   if [ ! -x "$QMLLINT" ]; then
     echo "bin/check: $QMLLINT not found (qt6-declarative)" >&2
     failed=1; note lint "not run: no qmllint"; return
   fi
-  local shadow="$scratch/lint"
+  local shadow="$scratch/lint" include=()
+  if [ "$QML_MODULES" = 1 ]; then shadow="$scratch/lint/qs"; include=(-I "$scratch/lint"); fi
   mkdir -p "$shadow"
   local files=() f
   while IFS= read -r f; do files+=("$f"); done < <(qml_files)
@@ -134,18 +151,34 @@ run_lint() {
     cp "$ROOT/$f" "$shadow/$f"
   done < <(qml_files; git -C "$ROOT" ls-files --cached --others --exclude-standard -- '*.js' | grep -v '^\.claude/')
   [ -f "$ROOT/.qmllint.ini" ] && cp "$ROOT/.qmllint.ini" "$shadow/.qmllint.ini"
-  for f in "$shadow"/*.qml; do
-    if grep -q '^pragma Singleton' "$f"; then
-      local name; name="$(basename "$f" .qml)"
-      printf 'singleton %s 1.0 %s.qml\n' "$name" "$name" >>"$shadow/qmldir"
-    fi
-  done
+  if [ "$QML_MODULES" = 1 ]; then
+    local d module name
+    while IFS= read -r d; do
+      module="qs${d#.}"; module="${module//\//.}"
+      printf 'module %s\n' "$module" >"$shadow/$d/qmldir"
+      for f in "$shadow/$d"/*.qml; do
+        name="$(basename "$f" .qml)"
+        if grep -q '^pragma Singleton' "$f"; then
+          printf 'singleton %s 1.0 %s.qml\n' "$name" "$name" >>"$shadow/$d/qmldir"
+        else
+          printf '%s 1.0 %s.qml\n' "$name" "$name" >>"$shadow/$d/qmldir"
+        fi
+      done
+    done < <(cd "$shadow" && find . -name '*.qml' -printf '%h\n' | sort -u)
+  else
+    for f in "$shadow"/*.qml; do
+      if grep -q '^pragma Singleton' "$f"; then
+        local name; name="$(basename "$f" .qml)"
+        printf 'singleton %s 1.0 %s.qml\n' "$name" "$name" >>"$shadow/qmldir"
+      fi
+    done
+  fi
 
   # Absolute paths: qmllint 6.12, given a relative one, fails to match a
   # `pragma Singleton` file to its own qmldir entry and reports "Type Theme
   # not declared as singleton in qmldir" on every singleton. The report's
   # names are made relative to the copy again below.
-  (cd "$shadow" && "$QMLLINT" --json "$scratch/lint.json" "${files[@]/#/$shadow/}" >"$scratch/lint.txt" 2>&1)
+  (cd "$shadow" && "$QMLLINT" ${include[@]+"${include[@]}"} --json "$scratch/lint.json" "${files[@]/#/$shadow/}" >"$scratch/lint.txt" 2>&1)
   if [ ! -s "$scratch/lint.json" ]; then
     cat "$scratch/lint.txt"
     failed=1; note lint "qmllint wrote no report"; return
@@ -285,7 +318,7 @@ hits = {}
 for rel in open(listing, encoding="utf-8").read().split("\n"):
     if not rel:
         continue
-    if rel == "Theme.qml" or rel == "ShotDriver.qml" or rel.startswith("tests/"):
+    if os.path.basename(rel) in ("Theme.qml", "ShotDriver.qml") or rel.startswith("tests/"):
         continue
     with open(os.path.join(root, rel), encoding="utf-8") as fh:
         for n, raw in enumerate(fh, 1):
